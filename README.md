@@ -18,7 +18,7 @@ Use it to give stock Jellyfin (with its built-in NFO and local-image support) a 
    python3 ta_nfo.py /mnt/media/tubearchivist
    ```
 
-3. The folder that holds the script now has one folder per channel, with readable names, season folders, NFOs, artwork and links to the videos:
+3. The folder that holds the script now has one folder per channel, with readable names, season folders, NFOs, artwork and links to the videos. By default, the existing legacy filename format is retained:
 
    ```
    /mnt/media/tanfo/ta_nfo.py
@@ -82,6 +82,35 @@ Jellyfin identifies a season by an integer, so a separate season per video type 
 
 The episode number is the upload hour (UTC) as `MMDDHH`, written as an integer: a video published on 11 September 2026 at 14:30 is season 2026, episode `91114`. Episodes sort chronologically within a season, and the number comes from the video's own timestamp, so it needs no knowledge of the other videos and stays the same across incremental runs. The month has no leading zero (an integer cannot hold one), while the day and hour are always two digits, so January 5 at 03:00 is `10503` and October 1 at 00:00 is `100100`. Videos uploaded in the same hour share an episode number. That is accepted, because it is rare and Jellyfin still lists each video. A video whose metadata has only a date and no time of day (the plain MP4 `date` atom) gets `MMDD00`. Dates are UTC. Without the `ta` tag the video type is unknown, so everything goes in the year's regular season. The numbers are the same in both modes. View mode (the default) also gives each season a `Season N` folder and a `season.nfo` with a readable title ("2026", "2026 Shorts", "2026 Streams"), which Jellyfin shows instead of "Season 12026" (checked on stock Jellyfin with the plugin off). In `--in-place` mode there are no season folders or titles, so stock Jellyfin shows "Season 12026".
 
+## Episode filename formats
+
+The default `--episode-format legacy` keeps existing behavior exactly:
+
+```
+20260911_[<YouTube ID>]_<Title>.mp4
+```
+
+For media servers that expect conventional season/episode tokens, use `--episode-format standard`:
+
+```
+<Channel> - S<season>E<episode> - [<YouTube ID>] - <Title>.mp4
+```
+
+For example, `Big Old Boats - S2026E91114 - [CEMidcuPIow] - The Forgotten WWI Ghost Ship Zebrina.mp4`. Season and episode come from the same metadata calculations described above; the episode is padded to at least three digits and larger values are never truncated. The YouTube ID remains in the name for stable identification. Channel names and titles are sanitized and the complete basename stays within the filename-length limit. If a video has no publication date, it is placed in `Season 0` and uses `E000` as a no-date filename sentinel; its NFO retains the existing behavior of omitting season, episode and aired-date fields rather than inventing metadata.
+
+Standard names apply to view mode only; `--episode-format standard` and `--migrate-names` are rejected with `--in-place`. Without `--migrate-names`, an existing episode keeps its current path even after changing the selected format, so incremental runs do not duplicate it. New episodes use the selected format. To rename generated files already in a view, preview first and then explicitly migrate:
+
+```sh
+python3 ta_nfo.py /mnt/media/tubearchivist --view-dir /mnt/media/tanfo \
+  --episode-format standard --migrate-names --dry-run
+python3 ta_nfo.py /mnt/media/tubearchivist --view-dir /mnt/media/tanfo \
+  --episode-format standard --migrate-names
+```
+
+Migration identifies episodes by their YouTube IDs and renames generated links, NFOs, artwork and verified subtitle links. It preflights destination collisions, leaves an unsafe entry unchanged and never renames or copies TubeArchivist source media. It can be rerun safely. `--cleanup` recognizes both filename formats; run with `--cleanup` only when the source library is mounted and populated.
+
+The standard `SxxExxx` filename pattern is intended for Silo-compatible season/episode matching and remains a conventional season/episode layout for Jellyfin. The generated naming convention is tested locally; actual Silo Server indexing has not been verified. Both formats preserve the same NFO metadata semantics and the existing legacy default is unchanged.
+
 ## Where the view can live
 
 **The default (view) mode is built from symlinks to the original videos, so the view folder needs a filesystem that supports them.** This is a hard requirement, not a tuning choice.
@@ -112,12 +141,14 @@ View mode is the default, the one the quick start uses. It builds a **separate l
   tvshow.nfo  poster.jpg  banner.jpg  fanart.jpg
   Season 2026/
     season.nfo
-    20260911_[<id>]_<Title>.mp4      -> symlink to the TubeArchivist video
+    20260911_[<id>]_<Title>.mp4      -> symlink to the TubeArchivist video (legacy default)
     20260911_[<id>]_<Title>.nfo
     20260911_[<id>]_<Title>-thumb.jpg
     20260911_[<id>]_<Title>.en.vtt   -> symlink (when TubeArchivist has one)
   Season 12026/   (shorts)     Season 22026/   (streams)
 ```
+
+With `--episode-format standard`, the episode files instead use names such as `NBC News - S2026E91114 - [<id>] - <Title>.mp4`; the NFO, thumbnail and subtitles use that same basename.
 
 ### Recommended setup: the same paths on the host and in every container
 
@@ -153,7 +184,9 @@ Rules:
 | Option | Meaning |
 | --- | --- |
 | `--view-dir DIR` | Build the view in DIR instead of the script folder. Must be outside the library. |
-| `--in-place` | Skip view mode and write NFOs and artwork next to the videos, inside the TubeArchivist folder (it must be writable). Gives ID-only names and no season folders. Cannot be combined with the view options. |
+| `--in-place` | Skip view mode and write NFOs and artwork next to the videos, inside the TubeArchivist folder (it must be writable). Gives ID-only names and no season folders. Cannot be combined with the view options, `--episode-format standard` or `--migrate-names`. |
+| `--episode-format {legacy,standard}` | Choose view episode basenames. `legacy` (default) preserves the existing `YYYYMMDD_[id]_Title` format; `standard` uses `Channel - S<season>E<episode> - [id] - Title`. |
+| `--migrate-names` | Explicitly rename existing generated view assets to the selected format. Use with `--dry-run` to preview. Not available with `--in-place`. |
 | `--view-library NAME` | Put the channels in a folder of this name inside the view. Default: none, the channels sit directly in the view. Use it when a program expects a fixed top folder such as `tvseries`. |
 | `--link-type symlink\|hard` | Default `symlink`. `hard` needs the view on the same filesystem as the library, and keeps the data on disk after TubeArchivist deletes a video. A container then needs only the view folder. |
 | `--workers N` | Parallel file reads and file-date checks (default 16). On a network share nearly all the time is spent waiting for the network, so more is faster; see "Large libraries and slow shares". |

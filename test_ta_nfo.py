@@ -687,6 +687,172 @@ class ViewModeTests(ViewBase):
         self.assertEqual(sorted(p.name for p in self.lib.iterdir()), [CHAN])
 
 
+class EpisodeFormatTests(ViewBase):
+    def standard_links(self):
+        return sorted(p for p in self.show.glob("Season */*.mp4") if ta_nfo.view_file(p.name))
+
+    def test_legacy_default_and_standard_metadata_match(self):
+        self.video("aaaaaaaaaaa", mp4_bytes(full_items()))
+        self.vrun()
+        (legacy,) = self.standard_links()
+        self.assertEqual(legacy.name, "20260911_[aaaaaaaaaaa]_TA title.mp4")
+        self.vrun("--episode-format", "standard")
+        self.assertEqual([p.name for p in self.standard_links()], [legacy.name])
+        self.vrun("--episode-format", "standard", "--migrate-names")
+        (standard,) = self.standard_links()
+        self.assertEqual(standard.name, "NBC News - S2026E91114 - [aaaaaaaaaaa] - TA title.mp4")
+        self.assertEqual(standard.resolve(), (self.ch / "aaaaaaaaaaa.mp4").resolve())
+        nfo = standard.with_suffix(".nfo").read_text()
+        self.assertIn("<season>2026</season>", nfo)
+        self.assertIn("<episode>91114</episode>", nfo)
+        self.assertIn("<title>TA title</title>", nfo)
+        self.assertIn(">aaaaaaaaaaa<", nfo)
+        self.assertTrue(standard.with_name(standard.stem + "-thumb.jpg").exists())
+
+    def test_large_season_and_episode_numbers_are_not_truncated(self):
+        self.video("aaaaaaaaaaa", mp4_bytes(full_items(vid_type="shorts", published=1798761599)))
+        self.vrun("--episode-format", "standard")
+        (link,) = self.standard_links()
+        self.assertIn("S12026E123123", link.name)
+
+    def test_undated_standard_video_uses_season_zero_and_sentinel_episode(self):
+        items = [item for item in full_items(published=None) if item[4:8] != b"\xa9day"]
+        self.video("aaaaaaaaaaa", mp4_bytes(items))
+        self.vrun("--episode-format", "standard")
+        (link,) = self.standard_links()
+        self.assertIn("S0E000", link.name)
+        self.assertEqual(link.parent.name, "Season 0")
+        nfo = link.with_suffix(".nfo").read_text()
+        self.assertNotIn("<season>", nfo)
+        self.assertNotIn("<episode>", nfo)
+
+    def test_unicode_sanitization_length_and_duplicate_titles(self):
+        title = '船 / "Special": ' + "é" * 180
+        self.video("aaaaaaaaaaa", mp4_bytes(full_items(title=title)))
+        self.video("bbbbbbbbbbb", mp4_bytes(full_items(title=title)))
+        self.vrun("--episode-format", "standard")
+        links = self.standard_links()
+        self.assertEqual(len(links), 2)
+        self.assertNotEqual(links[0].name, links[1].name)
+        self.assertTrue(all(len(link.name.encode("utf-8")) <= 200 for link in links))
+        self.assertTrue(all(set('/\\:*?"<>|').isdisjoint(link.name) for link in links))
+        self.assertTrue(all("船" in link.name for link in links))
+        self.assertTrue(all(len((link.stem + "-thumb.webp").encode("utf-8")) <= 200 for link in links))
+
+    def test_standard_incremental_and_cleanup_recognition(self):
+        source = self.video("aaaaaaaaaaa", mp4_bytes(full_items()))
+        self.vrun("--episode-format", "standard")
+        link = self.standard_links()[0]
+        before = link.stat().st_mtime_ns
+        code, out, _ = self.vrun("--episode-format", "standard")
+        self.assertEqual(code, 0)
+        self.assertIn("0 files written", out)
+        self.assertEqual(link.stat().st_mtime_ns, before)
+        self.assertTrue(link.is_symlink() and link.exists())
+        self.assertTrue(link.with_suffix(".nfo").exists())
+        self.assertTrue(link.with_name(link.stem + "-thumb.jpg").exists())
+        self.assertTrue(source.exists())
+        source.unlink()
+        self.vrun("--cleanup", "--episode-format", "standard")
+        self.assertFalse(link.exists())
+
+    def test_migration_dry_run_collision_and_idempotence(self):
+        source = self.video("aaaaaaaaaaa", mp4_bytes(full_items()))
+        (self.ch / "aaaaaaaaaaa.en.vtt").write_text("subs")
+        self.vrun()
+        old = self.standard_links()[0]
+        old_sidecar = old.with_name(old.stem + ".en.vtt")
+        original = sorted((str(p.relative_to(self.view)), p.is_symlink(),
+                           os.readlink(p) if p.is_symlink() else None,
+                           p.lstat().st_mtime_ns)
+                          for p in self.view.rglob("*"))
+        code, _, _ = self.vrun("--episode-format", "standard", "--migrate-names", "--dry-run")
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted((str(p.relative_to(self.view)), p.is_symlink(),
+                                 os.readlink(p) if p.is_symlink() else None,
+                                 p.lstat().st_mtime_ns)
+                                for p in self.view.rglob("*")), original)
+
+        target = self.show / "Season 2026" / "NBC News - S2026E91114 - [aaaaaaaaaaa] - TA title.mp4"
+        target.write_text("unrelated")
+        code, _, err = self.vrun("--episode-format", "standard", "--migrate-names")
+        self.assertEqual(code, 1)
+        self.assertIn("destination already exists", err)
+        self.assertTrue(old.exists())
+        self.assertEqual(target.read_text(), "unrelated")
+        target.unlink()
+
+        self.vrun("--episode-format", "standard", "--migrate-names")
+        (new,) = self.standard_links()
+        self.assertTrue((new.parent / (new.stem + ".en.vtt")).is_symlink())
+        self.assertFalse(old_sidecar.exists() or old_sidecar.is_symlink())
+        names = sorted(str(p.relative_to(self.view)) for p in self.view.rglob("*"))
+        code, out, _ = self.vrun("--episode-format", "standard", "--migrate-names")
+        self.assertEqual(code, 0)
+        self.assertIn("0 files written", out)
+        self.assertEqual(names, sorted(str(p.relative_to(self.view)) for p in self.view.rglob("*")))
+        self.assertTrue(source.exists())
+
+    def test_standard_hard_links_work(self):
+        source = self.video("aaaaaaaaaaa", mp4_bytes(full_items()))
+        with tempfile.TemporaryDirectory(dir=self.lib.parent) as other_view:
+            code, _, err = run(self.lib, "--view-dir", other_view, "--link-type", "hard",
+                               "--episode-format", "standard", auto_mode=False)
+            if os.stat(other_view).st_dev != os.stat(self.lib).st_dev:
+                self.assertEqual(code, 1)
+                self.assertIn("same filesystem", err)
+                return
+            self.assertEqual(code, 0, err)
+            link = next(Path(other_view).glob("*/Season */*.mp4"))
+            self.assertFalse(link.is_symlink())
+            self.assertTrue(os.path.samefile(link, source))
+
+    def test_standard_format_and_migration_are_rejected_in_place(self):
+        self.video("aaaaaaaaaaa", mp4_bytes(full_items()))
+        for args in (("--episode-format", "standard"), ("--migrate-names",)):
+            code, _, err = run(self.lib, "--in-place", *args)
+            self.assertEqual(code, 1)
+            self.assertIn("cannot be used with --in-place", err)
+
+    def test_silo_style_layout_and_repeat_execution(self):
+        channel_id = "UCUM0WOtnJVCmNUFkNGd-rGA"
+        source_dir = self.lib / channel_id
+        source_dir.mkdir()
+        channel = {"channel_id": channel_id, "channel_name": "Big Old Boats",
+                   "channel_description": "Boat history"}
+        first = source_dir / "CEMidcuPIow.mp4"
+        first.write_bytes(mp4_bytes(full_items(published=1789137011,
+                                               title="The Forgotten WWI Ghost Ship Zebrina",
+                                               channel=channel)))
+        second = source_dir / "NpiXDrfEnu8.mp4"
+        second.write_bytes(mp4_bytes(full_items(published=1789137101,
+                                                title="A Second Big Old Boat", channel=channel)))
+        before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (first, second)}
+        code, _, err = self.vrun("--episode-format", "standard")
+        self.assertEqual(code, 0, err)
+        show = self.view / "Big Old Boats"
+        links = sorted(p for p in show.glob("Season */*.mp4") if ta_nfo.view_file(p.name))
+        self.assertEqual(len(links), 2)
+        self.assertEqual(len({p.stem for p in links}), 2)
+        self.assertTrue((show / "tvshow.nfo").is_file())
+        for link in links:
+            self.assertIn("Big Old Boats - S2026E", link.name)
+            self.assertTrue(link.resolve().is_file())
+            self.assertTrue(link.with_suffix(".nfo").is_file())
+            nfo = link.with_suffix(".nfo").read_text()
+            match = re.search(r" - S(\d+)E(\d+) - \[([A-Za-z0-9_-]{11})\] - ", link.name)
+            self.assertIsNotNone(match)
+            self.assertIn(f"<season>{int(match[1])}</season>", nfo)
+            self.assertIn(f"<episode>{int(match[2])}</episode>", nfo)
+            self.assertIn(f">{match[3]}<", nfo)
+            self.assertTrue(link.with_name(link.stem + "-thumb.jpg").exists())
+        self.assertEqual({p: (p.read_bytes(), p.stat().st_mtime_ns) for p in before}, before)
+        names = [(p.name, p.stat().st_mtime_ns) for p in links]
+        self.vrun("--episode-format", "standard")
+        self.assertEqual(names, [(p.name, p.stat().st_mtime_ns)
+                                 for p in sorted(show.glob("Season */*.mp4")) if ta_nfo.view_file(p.name)])
+
+
 def playlist(pid="TA_playlist_aaaaaaaa-1111", name="Mix", refresh=100, entries=()):
     return {"playlist_id": pid, "playlist_name": name, "playlist_last_refresh": refresh, "playlist_active": False,
             "playlist_entries": [{"youtube_id": v, "title": f"Title {v}", "idx": i, "downloaded": True}
