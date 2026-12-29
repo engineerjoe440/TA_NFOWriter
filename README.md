@@ -40,6 +40,43 @@ python3 ta_nfo.py /mnt/media/tubearchivist --cleanup   # also remove links, NFOs
 
 The tool stops with an error, and writes nothing, if the script folder is inside the library or contains it, or if `ta_nfo.py` is a symlink. For other layouts, see "Other modes and options" below.
 
+## Container with scheduled runs
+
+The included `Dockerfile` builds a small Python Alpine image without extra Python packages. Its scheduler runs immediately, then waits `interval_seconds` **after each run completes** (daily by default). Runs never overlap within a container. A failed run is logged and retried at the next interval. The JSON file is reloaded before each run; a bad initial configuration stops the container, while an invalid later edit skips that run and is retried using the previous interval.
+
+1. Copy the example and edit it to match your paths and preferences:
+
+   ```sh
+   mkdir -p config
+   cp config.example.json config/config.json
+   ```
+
+   The example opts into `standard` filenames and `sequential` numbering for Silo; omit those settings to use the unchanged CLI defaults. `cleanup` defaults to false. Configure `library` and `view_dir` as absolute **container paths**. They must be distinct and neither can contain the other. The example uses `/data/media/tubearchivist` and `/data/media/youtube`.
+
+2. Edit the volume mappings in `compose.yaml` to match your host paths. For symlinks to resolve on both host and media-server containers, mount the TubeArchivist library at the **same absolute path** in all of them. The library is read-only and the view is writable. Mount the configuration **directory**, not just the file, so atomic file replacements are visible. Back up the view, including its `.ta_nfo_episodes.json` files.
+
+3. Give the container user read access to the config and source, and write access to the view. Compose uses numeric `PUID`/`PGID`, defaulting to `10001:10001`; set them to the IDs of a suitable existing user without making the container root:
+
+   ```sh
+   export PUID="$(id -u)" PGID="$(id -g)"
+   docker compose up -d --build
+   docker compose logs -f ta-nfowriter
+   ```
+
+   Export the same values in later shells, or put them in a local Compose `.env` file. The image itself defaults to UID/GID `10001:10001`; with `docker run`, use `--user UID:GID` to override it. The view and source must share a filesystem for `link_type: "hard"`. `link_root` can instead set symlink targets for another mount layout, but they may not resolve in the scheduler container. In-place mode requires a **writable** source mount: set `"in_place": true`, omit `view_dir` and other view-only options, and change the mount to read-write.
+
+The JSON keys correspond to the CLI options with hyphens replaced by underscores. Required keys are `library` and, in view mode, `view_dir`. Optional keys are `interval_seconds`, `episode_format`, `episode_numbering`, `link_type`, `link_root`, `view_library`, `min_age`, `channel_refresh_days`, `workers`, `cleanup`, `overwrite`, `dry_run`, `migrate_names`, `no_match_owner`, `quiet`, `progress`, `playlists`, `in_place`, `log`, and `jellyfin_url`. Booleans must be JSON `true`/`false`; numeric intervals are seconds and must be positive. Unknown keys and invalid values are errors. Set `JELLYFIN_API_KEY` via the container environment rather than storing credentials in the JSON file. `TA_NFO_CONFIG` changes the default `/config/config.json` path.
+
+For a one-off run, stop the scheduler first to avoid concurrent writers, then use (with `PUID` and `PGID` set as above):
+
+```sh
+docker compose stop ta-nfowriter
+docker compose run --rm ta-nfowriter --once
+docker compose up -d ta-nfowriter
+```
+
+`--once` returns the script's exit status. For migration, set `"migrate_names": true` and optionally `"dry_run": true` in the config, run `--once`, then remove those options before restarting the scheduler; otherwise migration will be attempted on every scheduled run. An existing view is never renamed just by selecting sequential numbering. Do not run more than one scheduler against the same view. The container forwards stop signals to the active run for a clean shutdown; allow enough stop grace time for your library.
+
 ## What it writes
 
 These are the files written in every mode. The names below are the in-place names; the default mode writes the same content under readable names (see "View mode details").

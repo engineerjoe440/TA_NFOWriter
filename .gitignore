@@ -8,3 +8,6 @@ HANDOFF.md
 # default view output (built next to the script)
 tvseries/
 nfoexample/
+# Local container configuration
+/config/
+/.env
