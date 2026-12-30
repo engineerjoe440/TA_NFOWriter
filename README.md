@@ -44,6 +44,8 @@ The tool stops with an error, and writes nothing, if the script folder is inside
 
 The included `Dockerfile` builds a small Python Alpine image without extra Python packages. Its scheduler runs immediately, then waits `interval_seconds` **after each run completes** (daily by default). Runs never overlap within a container. A failed run is logged and retried at the next interval. The JSON file is reloaded before each run; a bad initial configuration stops the container, while an invalid later edit skips that run and is retried using the previous interval.
 
+The container workflow publishes to `ghcr.io/engineerjoe440/ta_nfowriter` on branch pushes and manual runs. Builds from `main` receive `latest` and the `__version__` from `ta_nfo.py`; other branches receive `latest-dev` and `<version>-dev`. Development tags are shared and are updated by the most recently published non-main build. GHCR package visibility and access are controlled in GitHub package settings.
+
 1. Copy the example and edit it to match your paths and preferences:
 
    ```sh
