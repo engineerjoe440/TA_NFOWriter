@@ -93,8 +93,9 @@ services:
     stop_grace_period: 2m
     volumes:
       - ./ta-info-config:/config:ro
-      - /data/media/tubearchivist:/mnt/tubearchivist:ro
-      - /data/media/youtube:/mnt/youtube
+      # Paths must match!
+      - /mnt/tubearchivist:/mnt/tubearchivist:ro
+      - /mnt/youtube:/mnt/youtube
 ```
 
 ## What it writes
