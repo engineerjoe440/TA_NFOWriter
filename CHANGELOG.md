@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
+- Added improved series file naming generation to support Silo server. Use `--episode-format=standard` and `--episode-numbering=sequential` to use new features. Existing configuration applies by default.
+- Created Docker configuration to use script from container on scheduled cycle.
+
 ## [0.5.2] - 2026-10-10
 
 ### Added

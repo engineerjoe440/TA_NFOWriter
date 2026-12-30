@@ -1,0 +1,68 @@
+name: Container image
+
+on:
+  push:
+    branches:
+      - "**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: container-${{ github.ref == 'refs/heads/main' && 'main' || 'dev' }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: startsWith(github.ref, 'refs/heads/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine image tags
+        id: tags
+        env:
+          REPOSITORY: ${{ github.repository }}
+          REF: ${{ github.ref }}
+        run: |
+          python3 - <<'PY'
+          import ast
+          import os
+          import re
+          from pathlib import Path
+
+          tree = ast.parse(Path("ta_nfo.py").read_text(encoding="utf-8"))
+          versions = [
+              ast.literal_eval(node.value)
+              for node in tree.body
+              if isinstance(node, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == "__version__" for target in node.targets)
+          ]
+          if len(versions) != 1 or not isinstance(versions[0], str):
+              raise ValueError("ta_nfo.py must contain one literal __version__ string")
+          suffix = "" if os.environ["REF"] == "refs/heads/main" else "-dev"
+          version = versions[0] + suffix
+          if not re.fullmatch(r"[\w][\w.-]{0,127}", version, flags=re.ASCII):
+              raise ValueError("version is not a valid container tag")
+          image = "ghcr.io/" + os.environ["REPOSITORY"].lower()
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"image={image}\nversion={version}\nlatest=latest{suffix}\n")
+          PY
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.tags.outputs.image }}:${{ steps.tags.outputs.latest }}
+            ${{ steps.tags.outputs.image }}:${{ steps.tags.outputs.version }}

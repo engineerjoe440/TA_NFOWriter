@@ -1,0 +1,10 @@
+services:
+  ta-nfowriter:
+    build: .
+    user: "${PUID:-10001}:${PGID:-10001}"
+    restart: unless-stopped
+    stop_grace_period: 2m
+    volumes:
+      - ./config:/config:ro
+      - /mnt/tubearchivist:/mnt/tubearchivist:ro
+      - /mnt/youtube:/mnt/youtube

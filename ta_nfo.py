@@ -48,7 +48,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-__version__ = "0.5.2"  # bumped in the release commit; the dev branch keeps the last released value
+__version__ = "0.6.0"  # bumped in the release commit; the dev branch keeps the last released value
 
 CHANNEL_RE = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
 VIDEO_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -78,8 +78,11 @@ VIEW_SUFFIX = r"(\.mp4|\.nfo|-thumb\.(?:jpg|png|webp)|\.[A-Za-z0-9_-]+\.vtt)$"
 # current names: 20260911_[<id>]_<Title>.mp4 ; older names (still recognised): 2026-09-11 - <Title> [<id>].mp4
 VIEW_FILE_RE = re.compile(r"^(?:\d{8}|undated)_\[([A-Za-z0-9_-]{11})\]_.*?" + VIEW_SUFFIX)
 OLD_VIEW_FILE_RE = re.compile(r" \[([A-Za-z0-9_-]{11})\]" + VIEW_SUFFIX)
+STANDARD_VIEW_FILE_RE = re.compile(r"^.* - S\d+E\d{3,} - \[([A-Za-z0-9_-]{11})\] - .*?" + VIEW_SUFFIX)
 SIDECAR_RE = re.compile(r"^([A-Za-z0-9_-]{11})(\.(?:[A-Za-z0-9_-]+\.)?vtt)$")
 SEASON_LABELS = {"shorts": " Shorts", "streams": " Streams"}
+VIEW_BASENAME_MAX_BYTES = 188  # keeps the .mp4 and longest thumbnail extension within 200 bytes
+EPISODE_MAP = ".ta_nfo_episodes.json"
 
 
 # ---------------------------------------------------------------- MP4 reading (standard library only)
@@ -312,15 +315,19 @@ def episode_number(date, moment=None):
     return (date.month * 100 + date.day) * 100 + hour
 
 
-def episode_nfo(meta, video_id):
+def episode_nfo(meta, video_id, numbers=None):
     root = ET.Element("episodedetails")
     sub(root, "title", meta["title"])
     sub(root, "showtitle", meta["artist"])
     sub(root, "plot", meta["plot"])
     d = meta["date"]
-    if d:
+    if numbers is not None:
+        sub(root, "season", numbers[0])
+        sub(root, "episode", numbers[1])
+    elif d:
         sub(root, "season", season_number(d, meta["vid_type"]))
         sub(root, "episode", episode_number(d, meta["moment"]))
+    if d:
         sub(root, "aired", d.isoformat())
         sub(root, "premiered", d.isoformat())
         sub(root, "year", d.year)
@@ -424,6 +431,12 @@ def atomic_write(path: Path, data: bytes, ref: Path, match_owner: bool):
             tmp.unlink()
 
 
+def xml_bytes(root):
+    ET.indent(root)
+    body = '<?xml version="1.0" encoding="utf-8" standalone="yes"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
+    return body.encode("utf-8")
+
+
 class Ctx:
     def __init__(self, args, rep):
         self.args = args
@@ -431,6 +444,7 @@ class Ctx:
         self.stats = {"videos": 0, "written": 0, "removed": 0, "deferred": 0}
         self.playlists = {}  # playlist id -> newest playlist record seen this run (with "ref": a video path)
         self.links = {}  # video id -> episode link path made or planned this run
+        self.moved_links = {}  # old -> new paths, for generated playlists
         self.track_scan = False  # --playlists: read each channel's videos once, remembering the channels done
         self.scanned = set()  # channel ids already read for playlists (kept in <view>/Playlists/.scanned)
         self.dirty = set()  # playlist ids collected or changed since their file was last written
@@ -502,9 +516,7 @@ class Ctx:
         return text
 
     def write_xml(self, path: Path, root, ref: Path):
-        ET.indent(root)
-        body = '<?xml version="1.0" encoding="utf-8" standalone="yes"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
-        self.write(path, body.encode("utf-8"), ref)
+        self.write(path, xml_bytes(root), ref)
 
     def write_image(self, folder: Path, stem: str, data, ref: Path):
         if data:
@@ -780,14 +792,30 @@ def season_folder(meta):
     return f"Season {season_number(d, meta['vid_type'])}", f"{d.year}{SEASON_LABELS.get(meta['vid_type'] or '', '')}"
 
 
-def episode_base(meta, video_id):
+def episode_base(meta, video_id, episode_format="legacy", numbers=None):
     d = meta["date"]
-    return f"{d.strftime('%Y%m%d') if d else 'undated'}_[{video_id}]_{clean_name(meta['title'] or video_id, max_chars=TITLE_MAX_CHARS)}"
+    title = clean_name(meta["title"] or video_id, max_chars=TITLE_MAX_CHARS)
+    if episode_format == "legacy":
+        return f"{d.strftime('%Y%m%d') if d else 'undated'}_[{video_id}]_{title}"
+    if episode_format != "standard":
+        raise ValueError(f"unknown episode format: {episode_format}")
+
+    channel = clean_name(meta["artist"] or "Unknown channel", max_bytes=80, max_chars=64)
+    season = season_number(d, meta["vid_type"]) if d else 0
+    # No upload timestamp means no calculated episode number; E000 marks that absence without
+    # changing the season/episode fields written to the NFO.
+    episode = episode_number(d, meta["moment"]) if d else 0
+    if numbers is not None:
+        season, episode = numbers
+    prefix = f"{channel} - S{season}E{episode:03d} - [{video_id}] - "
+    available = max(1, VIEW_BASENAME_MAX_BYTES - len(prefix.encode("utf-8")))
+    title = clean_name(meta["title"] or video_id, max_bytes=available, max_chars=TITLE_MAX_CHARS)
+    return prefix + title
 
 
 def view_file(name):
     """(video id, suffix) for a file this tool made in a view, in the current or the older name format."""
-    m = VIEW_FILE_RE.match(name) or OLD_VIEW_FILE_RE.search(name)
+    m = VIEW_FILE_RE.match(name) or STANDARD_VIEW_FILE_RE.match(name) or OLD_VIEW_FILE_RE.search(name)
     return (m.group(1), m.group(2)) if m else None
 
 
@@ -845,6 +873,7 @@ class ViewIndex:
 def index_episodes(show: Path):
     """{video id: (season folder, base name)} for the links already in a view channel folder."""
     found = {}
+    scores = {}
     if not show.is_dir():
         return found
     for sd in show.iterdir():
@@ -852,9 +881,226 @@ def index_episodes(show: Path):
             continue
         for f in sd.iterdir():
             m = view_file(f.name)
-            if m and m[1] == ".mp4" and m[0] not in found:
-                found[m[0]] = (sd, f.name[:-4])
+            if m and m[1] == ".mp4":
+                score = 2 if f.is_symlink() else 0
+                nfo = sd / f"{f.name[:-4]}.nfo"
+                try:
+                    if f'type="youtube" default="true">{m[0]}<' in nfo.read_text(
+                            encoding="utf-8", errors="replace"):
+                        score = max(score, 1)
+                except OSError:
+                    pass
+                if m[0] not in found or score > scores[m[0]]:
+                    found[m[0]] = (sd, f.name[:-4])
+                    scores[m[0]] = score
     return found
+
+
+def read_episode_numbers(nfo: Path):
+    """Return coordinates in a generated NFO, if present."""
+    try:
+        root = ET.parse(nfo).getroot()
+    except FileNotFoundError:
+        return None
+    except (OSError, ET.ParseError) as e:
+        raise ValueError(f"cannot read episode numbers from {nfo}: {e}") from e
+    season, episode = root.findtext("season"), root.findtext("episode")
+    if season is None and episode is None:
+        return None
+    if season is None or episode is None or not season.isdigit() or not episode.isdigit():
+        raise ValueError(f"invalid season/episode numbers in {nfo}")
+    return int(season), int(episode)
+
+
+def load_episode_map(show: Path):
+    path = show / EPISODE_MAP
+    if path.is_symlink():
+        raise ValueError(f"episode number map must not be a symlink: {path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise ValueError(f"cannot read episode number map {path}: {e}") from e
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("episodes"), dict):
+        raise ValueError(f"invalid episode number map: {path}")
+    result = {}
+    used = set()
+    for vid, numbers in data["episodes"].items():
+        if (not VIDEO_RE.fullmatch(vid) or not isinstance(numbers, list) or len(numbers) != 2
+                or any(type(n) is not int for n in numbers) or numbers[0] < 0 or numbers[1] < 1
+                or tuple(numbers) in used):
+            raise ValueError(f"invalid or duplicate episode assignment for {vid} in {path}")
+        result[vid] = tuple(numbers)
+        used.add(tuple(numbers))
+    return result
+
+
+def assign_episode_numbers(show: Path, videos, episodes, assignments, ctx: Ctx, pool):
+    """Append stable assignments, ordered by publication time within each newly seen batch."""
+    candidates = [(path, mtime) for path, mtime in videos
+                  if path.stem not in assignments and (ctx.args.migrate_names or path.stem not in episodes)]
+    if not candidates:
+        return
+    reserved = set(assignments.values())
+    for sdir, base in episodes.values():
+        numbers = read_episode_numbers(sdir / f"{base}.nfo")
+        if numbers:
+            reserved.add(numbers)
+    maximum = {}
+    for season, episode in assignments.values():
+        maximum[season] = max(maximum.get(season, 0), episode)
+
+    pending = []
+    for path, meta, err in pool.map(lambda item: safe_read(item[0], False, False), candidates):
+        if err:
+            ctx.read_failed(path, err)
+        if meta is not None:
+            date = meta["date"]
+            season = season_number(date, meta["vid_type"]) if date else 0
+            moment = meta["moment"]
+            order = (date or datetime.date.max,
+                     moment.timetz().replace(tzinfo=None) if moment else datetime.time.min,
+                     path.stem)
+            pending.append((season, order, path))
+    for season, _, path in sorted(pending):
+        number = maximum.get(season, 0) + 1
+        while (season, number) in reserved:
+            number += 1
+        assignments[path.stem] = (season, number)
+        maximum[season] = number
+        reserved.add((season, number))
+    if not pending:
+        return
+    path = show / EPISODE_MAP
+    data = {"version": 1, "episodes": {vid: list(n) for vid, n in sorted(assignments.items())}}
+    body = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    ctx.rep.info(f"write {path}")
+    if os.path.lexists(path.with_name(path.name + ".tmp")):
+        raise FileExistsError(f"episode number map temporary file already exists: {path}.tmp")
+    if not ctx.args.dry_run:
+        atomic_write(path, body, pending[0][2], not ctx.args.no_match_owner)
+    ctx.stats["written"] += 1
+
+
+def _link_matches_source(ctx: Ctx, link: Path, source: Path):
+    if ctx.args.link_type == "hard":
+        try:
+            return os.path.samefile(link, source)
+        except OSError:
+            return False
+    expected = (os.path.join(ctx.args.link_root, source.parent.name, source.name)
+                if ctx.args.link_root else os.path.abspath(source))
+    return link.is_symlink() and os.readlink(link) == expected
+
+
+def migrate_episode(ctx: Ctx, source: Path, old_dir: Path, old_base: str,
+                    new_dir: Path, new_base: str, sidecars, new_nfo=None):
+    """Move only verified generated assets, after checking every destination for collisions."""
+    old_video = old_dir / f"{old_base}.mp4"
+    if not _link_matches_source(ctx, old_video, source):
+        ctx.rep.error(f"cannot safely migrate {old_video}: it is not a link to {source}")
+        return False
+
+    pairs = [(old_video, new_dir / f"{new_base}.mp4")]
+    old_nfo = old_dir / f"{old_base}.nfo"
+    if os.path.lexists(old_nfo) and (old_nfo.is_symlink() or not old_nfo.is_file()):
+        ctx.rep.error(f"cannot safely migrate {old_video}: invalid NFO {old_nfo}")
+        return False
+    if old_nfo.is_file():
+        try:
+            body = old_nfo.read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            ctx.rep.error(f"cannot inspect {old_nfo}: {e}")
+            return False
+        if f'type="youtube" default="true">{source.stem}<' not in body:
+            ctx.rep.error(f"cannot safely migrate {old_video}: {old_nfo} is not a generated NFO")
+            return False
+        pairs.append((old_nfo, new_dir / f"{new_base}.nfo"))
+    if (old_dir, old_base) == (new_dir, new_base):
+        return True
+
+    for ext in IMAGE_EXTS:
+        thumb = old_dir / f"{old_base}-thumb{ext}"
+        if thumb.is_file():
+            pairs.append((thumb, new_dir / f"{new_base}-thumb{ext}"))
+
+    source_sidecars = {suffix: path for suffix, path in sidecars.get(source.stem, [])}
+    for item in old_dir.iterdir():
+        if not item.name.startswith(old_base + ".") or not item.name.endswith(".vtt"):
+            continue
+        suffix = item.name[len(old_base):]
+        matching_source = source_sidecars.get(suffix)
+        if matching_source and _link_matches_source(ctx, item, matching_source):
+            pairs.append((item, new_dir / f"{new_base}{suffix}"))
+        else:
+            ctx.rep.error(f"cannot safely migrate {old_video}: cannot verify sidecar {item}")
+            return False
+    sidecar_destinations = [new_dir / f"{new_base}{suffix}" for suffix in source_sidecars]
+
+    old_paths = {old for old, _ in pairs}
+    destinations = {new_dir / f"{new_base}.mp4", new_dir / f"{new_base}.nfo"}
+    destinations.update(new_dir / f"{new_base}-thumb{ext}" for ext in IMAGE_EXTS)
+    destinations.update(sidecar_destinations)
+    for dest in destinations:
+        if os.path.lexists(dest) and dest not in old_paths:
+            ctx.rep.error(f"cannot safely migrate {old_video}: destination already exists: {dest}")
+            return False
+
+    ctx.rep.info(f"migrate {old_video} -> {pairs[0][1]}")
+    if ctx.args.dry_run:
+        ctx.stats["written"] += len(pairs)
+        return True
+
+    staged = []
+    committed = set()
+    updated_nfo = None
+    try:
+        new_dir.mkdir(parents=True, exist_ok=True)
+        for old, dest in pairs:
+            temporary = dest.with_name(f".{dest.name}.ta-migrate-{os.getpid()}")
+            if os.path.lexists(temporary):
+                raise FileExistsError(f"migration staging path already exists: {temporary}")
+            old.rename(temporary)
+            staged.append((old, temporary, dest))
+        for old, temporary, dest in staged:
+            if old == old_nfo and new_nfo is not None:
+                continue
+            if os.path.lexists(dest):
+                raise FileExistsError(f"destination appeared during migration: {dest}")
+            temporary.rename(dest)
+            committed.add(old)
+        if new_nfo is not None:
+            target_nfo = new_dir / f"{new_base}.nfo"
+            if os.path.lexists(target_nfo) or os.path.lexists(target_nfo.with_name(target_nfo.name + ".tmp")):
+                raise FileExistsError(f"NFO destination or temporary file already exists: {target_nfo}")
+            atomic_write(target_nfo, new_nfo, source, not ctx.args.no_match_owner)
+            updated_nfo = target_nfo
+        for old, temporary, _ in staged:
+            if old == old_nfo and new_nfo is not None:
+                temporary.unlink()
+        ctx.stats["written"] += len(pairs)
+        return True
+    except (OSError, KeyboardInterrupt) as e:
+        rollback_errors = []
+        if updated_nfo is not None and os.path.lexists(updated_nfo):
+            try:
+                updated_nfo.unlink()
+            except OSError as rollback_error:
+                rollback_errors.append(f"remove {updated_nfo}: {rollback_error}")
+        for old, temporary, dest in reversed(staged):
+            current = dest if old in committed else temporary
+            if os.path.lexists(current):
+                try:
+                    current.rename(old)
+                except OSError as rollback_error:
+                    rollback_errors.append(f"{current} -> {old}: {rollback_error}")
+        ctx.rep.error(f"cannot safely migrate {old_video}: {e}")
+        if rollback_errors:
+            ctx.rep.error("migration rollback was incomplete: " + "; ".join(rollback_errors))
+        if isinstance(e, KeyboardInterrupt):
+            raise
+        return False
 
 
 def ensure_link(ctx: Ctx, link: Path, src: Path):
@@ -958,6 +1204,7 @@ def process_channel_view(folder: Path, ctx: Ctx, pool, vindex: ViewIndex):
     all_videos = scan_videos(folder, pool)
     ctx.timing["scan"] += time.perf_counter() - t0
     existing = vindex.by_channel.get(folder.name)
+    assignments = load_episode_map(existing) if existing else {}
     if args.cleanup and existing:
         if all_videos:  # no videos at all could be an unmounted share
             cleanup_view(existing, {p.stem for p, _ in all_videos}, ctx)
@@ -979,7 +1226,7 @@ def process_channel_view(folder: Path, ctx: Ctx, pool, vindex: ViewIndex):
     full_scan = ctx.track_scan and folder.name not in ctx.scanned
     todo = []  # (path, mtime, needs files written?); a playlist-only re-read of a finished video skips its thumbnail
     for p, m in videos:
-        needs_files = (args.overwrite or p.stem not in episodes
+        needs_files = (args.overwrite or args.migrate_names or p.stem not in episodes
                        or stale(episodes[p.stem][0] / f"{episodes[p.stem][1]}.nfo", m))
         if needs_files or full_scan:
             todo.append((p, m, needs_files))
@@ -1015,6 +1262,9 @@ def process_channel_view(folder: Path, ctx: Ctx, pool, vindex: ViewIndex):
     if fresh and info is not None:
         ctx.write_xml(tvshow, tvshow_nfo(info, folder.name), info_path)
 
+    if args.episode_numbering == "sequential":
+        assign_episode_numbers(show, videos, episodes, assignments, ctx, pool)
+
     sidecars = scan_sidecars(folder)
     added = False
     # Videos are read ahead in parallel while the loop below writes; `todo` is in the same order as `videos`.
@@ -1032,13 +1282,62 @@ def process_channel_view(folder: Path, ctx: Ctx, pool, vindex: ViewIndex):
             if meta is not None and args.playlists:
                 ctx.collect_playlists(meta, path)
         ctx.tick(folder.name, n, len(videos))
+        numbers = assignments.get(vid) if args.episode_numbering == "sequential" else None
+        if args.episode_numbering == "sequential" and vid not in episodes and numbers is None:
+            continue
+        rewrite_numbers = False
+        migrated_nfo = False
         if vid in episodes:
             sdir, base = episodes[vid]
+            nfo_path = sdir / f"{base}.nfo"
+            old_numbers = read_episode_numbers(nfo_path) if (
+                args.migrate_names or vid in assignments or args.episode_numbering == "sequential") else None
+            if args.migrate_names and meta is not None:
+                sname, stitle = season_folder(meta)
+                if numbers is not None and numbers[0] != int(sname.split()[1]):
+                    ctx.rep.error(f"cannot migrate {path}: assigned season {numbers[0]} differs from current metadata")
+                    continue
+                desired_numbers = numbers
+                if desired_numbers is None and meta["date"]:
+                    desired_numbers = (season_number(meta["date"], meta["vid_type"]),
+                                       episode_number(meta["date"], meta["moment"]))
+                rewrite_numbers = old_numbers != desired_numbers
+                target_dir = show / sname
+                target_base = episode_base(meta, vid, args.episode_format, numbers)
+                moved = (sdir, base) != (target_dir, target_base)
+                nfo_data = xml_bytes(episode_nfo(meta, vid, numbers)) if rewrite_numbers and moved else None
+                if not migrate_episode(ctx, path, sdir, base, target_dir, target_base, sidecars, nfo_data):
+                    continue
+                if moved:
+                    ctx.moved_links[sdir / f"{base}.mp4"] = target_dir / f"{target_base}.mp4"
+                migrated_nfo = nfo_data is not None
+                sdir, base = target_dir, target_base
+                episodes[vid] = (sdir, base)
+                if not args.dry_run and not sdir.exists():
+                    sdir.mkdir(parents=True, exist_ok=True)
+                if not (sdir / "season.nfo").exists():
+                    number = int(sname.split()[1])
+                    ctx.write_xml(sdir / "season.nfo", season_nfo(number, stitle), path)
+            elif vid in assignments or args.episode_numbering == "sequential":
+                # Until explicitly migrated, retain the numbering actually published in the view.
+                if vid in assignments and not nfo_path.exists():
+                    season, episode = assignments[vid]
+                    token = f" - S{season}E{episode:03d} - [{vid}] - "
+                    if token not in base:
+                        ctx.rep.error(f"cannot preserve numbering for {path}: {nfo_path} is missing; "
+                                      "use --migrate-names to rebuild it")
+                        continue
+                    numbers = assignments[vid]
+                else:
+                    numbers = old_numbers
         else:
             if meta is None:
                 continue
             sname, stitle = season_folder(meta)
-            sdir, base = show / sname, episode_base(meta, vid)
+            if numbers is not None and numbers[0] != int(sname.split()[1]):
+                ctx.rep.error(f"cannot add {path}: assigned season {numbers[0]} differs from current metadata")
+                continue
+            sdir, base = show / sname, episode_base(meta, vid, args.episode_format, numbers)
             if not args.dry_run:
                 sdir.mkdir(exist_ok=True)
             if not (sdir / "season.nfo").exists():
@@ -1050,8 +1349,8 @@ def process_channel_view(folder: Path, ctx: Ctx, pool, vindex: ViewIndex):
             added = added or meta is not None
         for suffix, side in sidecars.get(vid, []):
             ensure_link(ctx, sdir / f"{base}{suffix}", side)
-        if meta is not None and (args.overwrite or stale(sdir / f"{base}.nfo", mtime)):
-            ctx.write_xml(sdir / f"{base}.nfo", episode_nfo(meta, vid), path)
+        if meta is not None and not migrated_nfo and (args.overwrite or rewrite_numbers or stale(sdir / f"{base}.nfo", mtime)):
+            ctx.write_xml(sdir / f"{base}.nfo", episode_nfo(meta, vid, numbers), path)
             ctx.write_image(sdir, f"{base}-thumb", meta["thumb"], path)
 
     if not (args.overwrite or fresh or channel_due(tvshow, show, newest_mtime, added, args.channel_refresh_days)):
@@ -1093,6 +1392,32 @@ def playlist_header(path: Path):
     except (OSError, ValueError, KeyError):
         pass
     return None
+
+
+def rewrite_migrated_playlists(ctx: Ctx, root: Path):
+    """Keep generated playlists usable even when migration runs without --playlists."""
+    pdir = root / PLAYLIST_FOLDER
+    if not ctx.moved_links or not pdir.is_dir():
+        return
+    moved = {os.path.abspath(old): new for old, new in ctx.moved_links.items()}
+    for path in pdir.glob("*.m3u8"):
+        if not playlist_header(path):
+            continue
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError as e:
+            ctx.rep.error(f"cannot read playlist {path}: {e}")
+            continue
+        changed = False
+        ref = None
+        for i, line in enumerate(lines):
+            if line and not line.startswith("#"):
+                new = moved.get(os.path.abspath(pdir / line))
+                if new is not None:
+                    lines[i] = os.path.relpath(new, pdir).replace(os.sep, "/")
+                    ref, changed = new, True
+        if changed:
+            ctx.write(path, ("\n".join(lines) + "\n").encode("utf-8"), ref)
 
 
 def render_playlist(pl, entries, pdir: Path):
@@ -1275,6 +1600,12 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true", help="show what would be written or removed")
     ap.add_argument("--cleanup", action="store_true",
                     help="remove .nfo/-thumb files whose .mp4 no longer exists")
+    ap.add_argument("--episode-format", choices=("legacy", "standard"), default="legacy",
+                    help="episode link names: legacy YYYYMMDD_[id]_Title (default) or standard SxxExxx")
+    ap.add_argument("--episode-numbering", choices=("original", "sequential"), default="original",
+                    help="episode numbering: original upload hour (default) or stable per-season sequence")
+    ap.add_argument("--migrate-names", action="store_true",
+                    help="rename existing generated view files to --episode-format (use --dry-run to preview)")
     ap.add_argument("--channel-refresh-days", type=float, default=DEFAULT_CHANNEL_REFRESH_DAYS, metavar="N",
                     help="minimum age of tvshow.nfo before channel info is rebuilt (default %(default)s)")
     ap.add_argument("--min-age", type=float, default=DEFAULT_MIN_AGE_MINUTES, metavar="MINUTES",
@@ -1319,8 +1650,10 @@ def main(argv=None):
         return 1
 
     if args.in_place:
-        if args.view_dir or args.link_root or args.link_type != "symlink" or args.view_library or args.playlists:
-            rep.error("--view-dir, --view-library, --link-type, --link-root and --playlists cannot be used with --in-place")
+        if (args.view_dir or args.link_root or args.link_type != "symlink" or args.view_library or args.playlists
+                or args.episode_format != "legacy" or args.episode_numbering != "original" or args.migrate_names):
+            rep.error("--view-dir, --view-library, --link-type, --link-root, --playlists, --episode-format standard "
+                      "--episode-numbering sequential and --migrate-names cannot be used with --in-place")
             return 1
     else:
         args.view_dir_is_default = args.view_dir is None
@@ -1394,6 +1727,8 @@ def main(argv=None):
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
 
+    if vindex and args.migrate_names:
+        rewrite_migrated_playlists(ctx, vindex.root)
     if vindex and args.playlists:
         write_playlists(ctx, vindex.root, only=set(ctx.dirty) if interrupted else None)
         if args.cleanup and not interrupted:
