@@ -79,6 +79,24 @@ docker compose up -d ta-nfowriter
 
 `--once` returns the script's exit status. For migration, set `"migrate_names": true` and optionally `"dry_run": true` in the config, run `--once`, then remove those options before restarting the scheduler; otherwise migration will be attempted on every scheduled run. An existing view is never renamed just by selecting sequential numbering. Do not run more than one scheduler against the same view. The container forwards stop signals to the active run for a clean shutdown; allow enough stop grace time for your library.
 
+### Running Container in Compose
+
+Use the following configuration (modified for your system, of course) to get this up and running with Docker Compose.
+
+```yaml
+services:
+  ta-info:
+    image: ghcr.io/engineerjoe440/ta_nfowriter:latest
+    container_name: ta-info-writer
+    user: "${PID:-10001}:${GID:-10001}"
+    restart: unless-stopped
+    stop_grace_period: 2m
+    volumes:
+      - ./ta-info-config:/config:ro
+      - /data/media/tubearchivist:/mnt/tubearchivist:ro
+      - /data/media/youtube:/mnt/youtube
+```
+
 ## What it writes
 
 These are the files written in every mode. The names below are the in-place names; the default mode writes the same content under readable names (see "View mode details").
