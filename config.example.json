@@ -1,6 +1,6 @@
 {
-  "library": "/data/media/tubearchivist",
-  "view_dir": "/data/media/youtube",
+  "library": "/mnt/tubearchivist",
+  "view_dir": "/mnt/youtube",
   "interval_seconds": 86400,
   "episode_format": "standard",
   "episode_numbering": "sequential",

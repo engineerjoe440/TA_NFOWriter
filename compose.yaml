@@ -6,5 +6,5 @@ services:
     stop_grace_period: 2m
     volumes:
       - ./config:/config:ro
-      - /data/media/tubearchivist:/data/media/tubearchivist:ro
-      - /data/media/youtube:/data/media/youtube
+      - /mnt/tubearchivist:/mnt/tubearchivist:ro
+      - /mnt/youtube:/mnt/youtube
