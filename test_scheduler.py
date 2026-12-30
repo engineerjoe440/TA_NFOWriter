@@ -1,6 +1,5 @@
 """Tests for the container scheduler and JSON configuration."""
 import json
-import os
 import signal
 import subprocess
 import sys
